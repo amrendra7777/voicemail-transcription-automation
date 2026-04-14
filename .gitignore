@@ -1,0 +1,16 @@
+# Environment variables (Never commit secrets!)
+.env
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Audio / text data (Avoid committing large files or PII)
+input_audio/
+outputs/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
