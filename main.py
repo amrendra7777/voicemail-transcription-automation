@@ -48,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 POLLING_INTERVAL = int(os.getenv("POLLING_INTERVAL_SECONDS", "60"))
 DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
+TEST_MODE = os.getenv("TEST_MODE", "false").lower() == "true"
 
 # Backoff configuration for 429 rate limiting
 BACKOFF_BASE = 60     # seconds
@@ -261,13 +262,19 @@ def main() -> None:
     logger.info("Voicemail-to-Email Transcription Pipeline - Phase 2")
     logger.info("=" * 60)
 
+    if TEST_MODE:
+        logger.info(
+            "[TEST MODE] Using device code flow. "
+            "Open the URL below in your browser to authenticate."
+        )
+
     if DRY_RUN:
         logger.info("[DRY RUN] Mode enabled. Replies and read-marks will be skipped.")
 
     try:
         auth_manager = GraphAuthManager()
         token = auth_manager.get_access_token()
-        graph_client = GraphMailClient(access_token=token)
+        graph_client = GraphMailClient(access_token=token, test_mode=TEST_MODE)
         storage = BlobStorageManager()
         processor = TranscriptionManager()
         db = ProcessedMessageDB()

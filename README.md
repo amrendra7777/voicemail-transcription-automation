@@ -123,6 +123,38 @@ In DRY_RUN mode, the pipeline runs the full flow (fetch, download, transcribe) b
 
 This is recommended for initial setup and validation before going live.
 
+### Testing Locally (Test Mode)
+
+Test Mode allows you to run the pipeline against a **personal Microsoft account** (@outlook.com, @hotmail.com, @live.com) using interactive device code authentication. This avoids needing an Exchange Online license or admin consent.
+
+**Azure Portal setup for Test Mode:**
+
+1. Go to your **App Registration** in the Azure Portal.
+2. Navigate to **Authentication** > **Add a platform** > **Mobile and desktop applications**.
+3. Check the box for `https://login.microsoftonline.com/common/oauth2/nativeclient` as a redirect URI.
+4. Under **Supported account types**, select **"Personal Microsoft accounts only"** (or **"Accounts in any organizational directory and personal Microsoft accounts"** if you want both).
+5. Go to **API permissions** > **Add a permission** > **Microsoft Graph** > **Delegated permissions**:
+   - `Mail.ReadWrite`
+   - `Mail.Send`
+6. Remove any **Application permissions** for Mail (they require Exchange Online and will not work with personal accounts).
+
+**Running in Test Mode:**
+
+1. Set the following in your `.env` file:
+   ```
+   TEST_MODE=true
+   DRY_RUN=true       # Recommended for first run
+   ```
+2. Run the pipeline:
+   ```bash
+   python main.py
+   ```
+3. The terminal will display a URL and a device code. Open the URL in your browser and enter the code to authenticate with your personal Microsoft account.
+4. Send yourself a test email with an audio attachment (.mp3, .wav, .m4a) to your personal mailbox.
+5. The pipeline will pick it up on the next poll cycle.
+
+**Note:** In Test Mode, the pipeline uses the `/me/messages` Graph endpoint (delegated permissions) instead of `/users/{MAILBOX_USER_ID}/messages` (application permissions). `MAILBOX_USER_ID`, `AZURE_CLIENT_SECRET`, and `AZURE_TENANT_ID` are not required in Test Mode.
+
 ## Important Notes
 
 ### SQLite Limitation

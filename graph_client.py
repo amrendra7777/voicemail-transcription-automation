@@ -2,11 +2,13 @@
 graph_client.py - Microsoft Graph API Mail Client
 
 Handles fetching unread emails, downloading attachments, sending replies,
-and marking messages as read. Uses /users/{MAILBOX_USER_ID}/messages
-endpoints (application-level access via client credentials flow).
+and marking messages as read.
 
-IMPORTANT: Do NOT use /me/messages. The /me endpoint requires delegated
-permissions and will return HTTP 403 under the client credentials flow.
+Endpoint selection:
+    - Production (TEST_MODE=false): Uses /users/{MAILBOX_USER_ID}/messages
+      (application-level access via client credentials flow).
+    - Test (TEST_MODE=true): Uses /me/messages (delegated access via
+      device code flow for personal accounts).
 """
 
 import os
@@ -27,20 +29,33 @@ GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
 class GraphMailClient:
     """Wraps Microsoft Graph REST API calls for mailbox operations."""
 
-    def __init__(self, access_token: str, mailbox_user_id: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        access_token: str,
+        mailbox_user_id: Optional[str] = None,
+        test_mode: bool = False,
+    ) -> None:
         """
         Initializes the Graph mail client.
 
         Args:
             access_token: A valid OAuth2 bearer token.
-            mailbox_user_id: The UPN or object ID of the target mailbox.
-                             Falls back to MAILBOX_USER_ID env var.
+            mailbox_user_id: The UPN or object ID of the target mailbox
+                             (production mode only). Falls back to env var.
+            test_mode: If True, uses /me endpoint (delegated permissions).
+                       If False, uses /users/{id} endpoint (application permissions).
         """
-        self._user_id = mailbox_user_id or os.getenv("MAILBOX_USER_ID")
-        if not self._user_id:
-            raise ValueError("MAILBOX_USER_ID must be set in .env or passed directly.")
+        self._test_mode = test_mode
 
-        self._base = f"{GRAPH_BASE_URL}/users/{self._user_id}"
+        if test_mode:
+            self._base = f"{GRAPH_BASE_URL}/me"
+            logger.info("GraphMailClient initialized in TEST MODE (/me endpoint).")
+        else:
+            self._user_id = mailbox_user_id or os.getenv("MAILBOX_USER_ID")
+            if not self._user_id:
+                raise ValueError("MAILBOX_USER_ID must be set in .env or passed directly.")
+            self._base = f"{GRAPH_BASE_URL}/users/{self._user_id}"
+
         self._session = requests.Session()
         self._session.headers.update({
             "Authorization": f"Bearer {access_token}",
