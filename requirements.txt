@@ -1,2 +1,5 @@
 groq>=0.4.0
 python-dotenv>=1.0.0
+msal>=1.28.0
+requests>=2.31.0
+azure-storage-blob>=12.19.0

@@ -1,4 +1,4 @@
-# Environment variables (Never commit secrets!)
+# Environment variables
 .env
 
 # Virtual environments
@@ -9,6 +9,9 @@ env/
 # Audio / text data (Avoid committing large files or PII)
 input_audio/
 outputs/
+
+# SQLite database (contains message IDs - not suitable for version control)
+*.db
 
 # Python artifacts
 __pycache__/

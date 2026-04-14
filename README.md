@@ -1,44 +1,151 @@
-# Voicemail Transcription Demo (Phase 1)
+# Voicemail-to-Email Transcription Pipeline
 
-This is a high-quality portfolio project demonstrating a serverless-ready approach to transcribing and summarizing voicemails using state-of-the-art conversational AI models via the Groq API. It operates entirely on open-source weights using zero-cost free-tier APIs.
+A production-grade Python system that monitors a Microsoft Outlook (Office 365) inbox for voicemail audio attachments, transcribes them using Groq's Whisper model, summarizes the content, and replies to the sender with a structured transcription report. Audio files are archived in GDPR-compliant Azure Blob Storage.
 
-## Phase 1 vs Phase 2 Roadmap
+## Architecture
 
-### Phase 1: Voicemail Transcription Demo (Current)
-This phase introduces the core capabilities. It processes a batch of local audio files via a modular `TranscriptionManager` class. 
-- **Core Technology**: Python, Groq (`whisper-large-v3-turbo` for transcription, `llama-3.1-8b-instant` for summarization).
-- **Functionality**: Batch scans folders for `.wav` and `.mp3` files, creates transcripts and a 1-2 sentence summarization.
-- **Output**: Standardized `.txt` files containing the explicit file name, exact dynamic timestamps, AI summaries, and full transcripts.
+```
+                           Polling Loop (60s)
+                                 |
+                                 v
++--------+    OAuth2     +--------------+    REST     +-----------+
+|  Entra | <-----------> |   auth.py    | ----------> |  MS Graph |
+|   ID   |   (client     |              |             |   API     |
++--------+   credentials)+--------------+             +-----------+
+                                                        |       ^
+                                fetch_unread_emails()   |       | send_reply()
+                                download_attachment()   v       | mark_as_read()
+                                               +----------------+
+                                               | graph_client.py|
+                                               | (MIME filter)  |
+                                               +-------+--------+
+                                                       |
+                              audio bytes (in-memory)   |
+                         +-----------------------------+
+                         |                             |
+                         v                             v
+                  +-----------+               +--------------+
+                  |storage.py |               |processor.py  |
+                  |Azure Blob |               |Groq Whisper  |
+                  |(GDPR only)|               |+ Llama       |
+                  +-----------+               +--------------+
+                                                       |
+                                                       v
+                                               +--------------+
+                                               | database.py  |
+                                               | SQLite       |
+                                               | (idempotency)|
+                                               +--------------+
+```
 
-### Phase 2: Outlook Webhook Integration (Future)
-The `TranscriptionManager` is specifically designed to be fully modular. The `transcribe_audio` standalone method already accepts byte streams alongside standard file paths. This guarantees a seamless transition to Webhook environments.
-- **Goal**: Hook into an Outlook mailbox that receives voicemails via email. 
-- **Action**: A cloud function will receive an email payload containing an audio attachment in raw bytes. It will pipe the bytes directly into the `transcribe_audio` method without creating intermediary local files.
-- **Delivery**: The system will analyze the pipeline and return the standardized format payload to the webhook, which naturally replies to the user in the email thread.
+**Pipeline order per email**: fetch -> download -> filter -> store -> transcribe -> reply -> mark_as_read
+
+## Phase 1 vs Phase 2
+
+| Feature                  | Phase 1                         | Phase 2                                  |
+|--------------------------|---------------------------------|------------------------------------------|
+| Input                    | Local folder scan               | Microsoft Graph API (Office 365 inbox)   |
+| Authentication           | None                            | OAuth2 client credentials (MSAL)         |
+| Storage                  | Local filesystem                | Azure Blob Storage (EU, GDPR-compliant)  |
+| Processing               | Batch over local files          | Real-time polling loop (60s interval)    |
+| Output                   | `.txt` files in `outputs/`      | Email reply to sender                    |
+| State Management         | None                            | SQLite (idempotent processing)           |
+| Error Handling            | Basic try/except                | Structured (401/429/404/Groq/reply)      |
+
+## Prerequisites
+
+- Python 3.10+
+- An Azure subscription (free tier works)
+- A Groq API key (free tier at [console.groq.com](https://console.groq.com))
+
+## Azure App Registration Setup
+
+1. Go to **Azure Portal** > **Entra ID** (Azure Active Directory) > **App registrations** > **New registration**.
+2. Name the application (e.g., `voicemail-transcription-pipeline`).
+3. Set **Supported account types** to your organization only (single tenant).
+4. After creation, note the **Application (client) ID** and **Directory (tenant) ID**.
+5. Go to **Certificates & secrets** > **New client secret**. Copy the **Value** (not the Secret ID).
+6. Go to **API permissions** > **Add a permission** > **Microsoft Graph** > **Application permissions**:
+   - `Mail.ReadWrite`
+   - `Mail.Send`
+7. Click **Grant admin consent** for your organization.
+
+### Finding MAILBOX_USER_ID
+
+The `MAILBOX_USER_ID` is the UPN (e.g., `user@yourdomain.com`) or the Object ID of the mailbox user:
+
+1. Go to **Entra ID** > **Users** > select the target user.
+2. Copy either the **User principal name** or the **Object ID**.
+3. Set it in your `.env` file.
+
+## Installation
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Configuration
+
+Copy the example environment file and fill in your credentials:
+
+```bash
+cp .env.example .env
+```
+
+All variables are documented with inline comments in `.env.example`.
 
 ## Usage
 
-### Prerequisites
-Make sure you have Python 3.10+ installed.
+### Production Mode
 
-1. **Install Requirements**
-   ```bash
-   pip install -r requirements.txt
-   ```
+```bash
+python main.py
+```
 
-2. **Configuration**
-   Copy `.env.example` to `.env` and fill your zero-cost Groq API key:
-   ```bash
-   cp .env.example .env
-   ```
-   Add your key: `GROQ_API_KEY=your_groq_api_key_here`
+The pipeline will start polling every 60 seconds (configurable via `POLLING_INTERVAL_SECONDS`).
 
-3. **Running the Batch Processor**
-   Place your voicemail files (`.wav` or `.mp3`) inside the automatically created `input_audio/` directory.
+### DRY_RUN Mode
 
-   Execute the main entrypoint:
-   ```bash
-   python main.py
-   ```
+For safe testing against a live mailbox without sending replies or modifying email state:
 
-   The application scans the directory entirely and produces your standard `.txt` outputs to the `outputs/` folder.
+```bash
+# In your .env file, set:
+DRY_RUN=true
+```
+
+In DRY_RUN mode, the pipeline runs the full flow (fetch, download, transcribe) but skips `send_reply()` and `mark_as_read()`. It logs what would have happened:
+
+```
+[DRY RUN] Would have sent reply to user@example.com
+```
+
+This is recommended for initial setup and validation before going live.
+
+## Important Notes
+
+### SQLite Limitation
+
+The SQLite database (`processed_messages.db`) is suitable for **single-instance deployments only**. Running multiple concurrent processes against the same database file may cause locking issues. For multi-instance or distributed deployments, migrate to a networked database such as PostgreSQL.
+
+### GDPR Compliance
+
+- Azure Blob Storage must be provisioned in an **EU region** (e.g., `francecentral`, `westeurope`).
+- Audio data may contain personal information. Configure an Azure Blob **Lifecycle Management policy** to auto-delete blobs after your retention period (e.g., 90 days).
+- The processor reads audio from in-memory bytes only; blob storage serves as an audit archive.
+
+## Project Structure
+
+```
+.
+├── auth.py              # Microsoft Graph OAuth2 authentication (MSAL)
+├── graph_client.py      # Email fetching, MIME filtering, replies, read-marking
+├── storage.py           # Azure Blob Storage (GDPR audit retention)
+├── processor.py         # Groq Whisper transcription + Llama summarization
+├── database.py          # SQLite idempotency tracking
+├── main.py              # Orchestrator with polling loop and error handling
+├── requirements.txt     # Python dependencies
+├── .env.example         # Environment variable template
+└── .gitignore           # Git exclusions
+```

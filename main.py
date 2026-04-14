@@ -1,138 +1,292 @@
-import os
-import datetime
-import logging
-from pathlib import Path
-from dotenv import load_dotenv
-from groq import Groq
+"""
+main.py - Voicemail-to-Email Transcription Pipeline Orchestrator
 
-# Configure logging
+Entry point for Phase 2. Runs a polling loop that:
+1. Authenticates with Microsoft Graph via OAuth2 client credentials
+2. Fetches unread emails with attachments
+3. Filters for audio/* MIME type attachments
+4. Uploads audio to Azure Blob Storage (GDPR audit retention)
+5. Transcribes and summarizes audio via Groq API
+6. Replies to the sender with the transcription report
+7. Marks the email as read (ONLY after reply succeeds)
+
+Supports DRY_RUN mode for safe testing against live mailboxes.
+
+Error handling:
+    - 401: Force token refresh, retry once
+    - 429: Exponential backoff with jitter (60s start, 600s cap)
+    - 404 on attachment: Log and skip, continue processing
+    - Groq failure: Send failure-notification reply, mark as read
+    - Reply send failure: Do NOT mark as read (retry on next poll)
+"""
+
+import os
+import sys
+import time
+import random
+import logging
+
+from dotenv import load_dotenv
+import requests
+
+from auth import GraphAuthManager
+from graph_client import GraphMailClient
+from storage import BlobStorageManager
+from processor import TranscriptionManager
+from database import ProcessedMessageDB
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+load_dotenv()
+
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
 
-# Load environment variables
-load_dotenv()
+POLLING_INTERVAL = int(os.getenv("POLLING_INTERVAL_SECONDS", "60"))
+DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
 
-class TranscriptionManager:
-    def __init__(self, api_key: str = None):
-        """Initializes the Groq client. Uses GROQ_API_KEY from environment if not provided."""
-        key = api_key or os.getenv("GROQ_API_KEY")
-        if not key:
-            raise ValueError("GROQ_API_KEY is not set. Please provide it or set it in .env.")
-        self.client = Groq(api_key=key)
-        self.transcription_model = "whisper-large-v3-turbo"
-        self.summarization_model = "llama-3.1-8b-instant"
+# Backoff configuration for 429 rate limiting
+BACKOFF_BASE = 60     # seconds
+BACKOFF_CAP = 600     # seconds
+backoff_delay = BACKOFF_BASE
 
-    def transcribe_audio(self, audio_source) -> str:
-        """
-        Transcribes audio using Groq's Whisper model.
-        Accepts a file path (str/Path) or a byte stream (bytes).
-        """
-        if isinstance(audio_source, (str, Path)):
-            with open(audio_source, "rb") as f:
-                file_data = f.read()
-            filename = Path(audio_source).name
-        elif isinstance(audio_source, bytes):
-            file_data = audio_source
-            filename = "audio_stream.wav"
+
+def reset_backoff() -> None:
+    """Resets the exponential backoff delay to the base value."""
+    global backoff_delay
+    backoff_delay = BACKOFF_BASE
+
+
+def apply_backoff(retry_after: int = None) -> None:
+    """
+    Applies exponential backoff with jitter.
+
+    Args:
+        retry_after: Value from the Retry-After header, if present.
+    """
+    global backoff_delay
+
+    if retry_after:
+        delay = retry_after
+        logger.info("Using Retry-After header value: %ds.", delay)
+    else:
+        jitter = random.uniform(0, backoff_delay * 0.1)
+        delay = min(backoff_delay + jitter, BACKOFF_CAP)
+        backoff_delay = min(backoff_delay * 2, BACKOFF_CAP)
+        logger.info("Backoff delay: %.1fs (next: %.1fs, cap: %ds).", delay, backoff_delay, BACKOFF_CAP)
+
+    time.sleep(delay)
+
+
+def process_single_email(
+    message: dict,
+    graph_client: GraphMailClient,
+    storage: BlobStorageManager,
+    processor: TranscriptionManager,
+    db: ProcessedMessageDB,
+) -> None:
+    """
+    Processes a single email through the full pipeline.
+
+    Pipeline order: fetch -> download -> filter -> store -> transcribe -> reply -> mark_as_read
+    mark_as_read is ALWAYS the final step and ONLY called after reply succeeds.
+
+    Args:
+        message: A message dict from the Graph API.
+        graph_client: Authenticated Graph mail client.
+        storage: Azure Blob Storage manager.
+        processor: Groq transcription/summarization processor.
+        db: SQLite database for idempotency tracking.
+    """
+    message_id = message["id"]
+    subject = message.get("subject", "(no subject)")
+    sender = message.get("from", {}).get("emailAddress", {}).get("address", "unknown")
+
+    # Step 1: Check idempotency
+    if db.is_processed(message_id):
+        logger.info("Skipping already-processed message: %s", subject)
+        return
+
+    logger.info("Processing email from '%s': '%s'", sender, subject)
+
+    # Step 2: Filter audio attachments by MIME type
+    raw_attachments = message.get("attachments", [])
+    audio_attachments = graph_client.filter_audio_attachments(raw_attachments)
+
+    if not audio_attachments:
+        logger.info("No valid audio attachments in email '%s'. Sending notification.", subject)
+        if DRY_RUN:
+            logger.info("[DRY RUN] Would have sent no-audio reply to %s", sender)
         else:
-            raise TypeError("audio_source must be a file path (str/Path) or bytes.")
+            graph_client.send_no_audio_reply(message_id)
+            graph_client.mark_as_read(message_id)
+        db.mark_processed(message_id)
+        return
 
-        file_tuple = (filename, file_data)
-        
-        response = self.client.audio.transcriptions.create(
-            file=file_tuple,
-            model=self.transcription_model,
-        )
-        return response.text
+    # Step 3: Process each valid audio attachment
+    all_reports = []
+    had_failure = False
 
-    def summarize_text(self, text: str) -> str:
-        """
-        Summarizes the transcription text into 1-2 sentences using Groq's Llama model.
-        """
-        if not text or not text.strip():
-            return "No transcript available to summarize."
-            
-        response = self.client.chat.completions.create(
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You are a professional assistant. Summarize the provided voicemail transcript in 1-2 concise sentences. Do not converse, just provide the summary."
-                },
-                {
-                    "role": "user",
-                    "content": f"Transcript:\n{text.strip()}"
-                }
-            ],
-            model=self.summarization_model,
-        )
-        summary = response.choices[0].message.content
-        return summary.strip()
+    for attachment in audio_attachments:
+        att_name = attachment.get("name", "unknown")
 
-    def process_file(self, file_path: str, output_dir: str):
-        """
-        Processes a single audio file and saves the output to a text file.
-        """
-        path = Path(file_path)
-        output_path = Path(output_dir) / f"{path.stem}.txt"
-        
+        # Download attachment bytes
         try:
-            transcript = self.transcribe_audio(path)
-            summary = self.summarize_text(transcript)
-            
-            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            output_content = (
-                f"File: {path.name}\n"
-                f"Timestamp: {timestamp}\n"
-                f"Summary: {summary}\n"
-                f"Transcript: {transcript}\n"
-            )
-            
-            with open(output_path, "w", encoding="utf-8") as f:
-                f.write(output_content)
-                
-            logger.info(f"Successfully processed {path.name} -> {output_path.name}")
-        except Exception as e:
-            logger.error(f"Error processing {path.name}: {e}")
+            audio_bytes = graph_client.download_attachment_bytes(attachment)
+        except (KeyError, Exception) as e:
+            logger.error("Failed to download attachment '%s': %s", att_name, e)
+            continue
 
-    def process_batch(self, input_dir: str, output_dir: str):
-        """
-        Scans an input directory for .wav and .mp3 files and processes each.
-        """
-        input_path = Path(input_dir)
-        output_path = Path(output_dir)
-        
-        if not input_path.exists() or not input_path.is_dir():
-            logger.error(f"Input directory does not exist: {input_dir}")
+        # Upload to Azure Blob Storage (GDPR audit retention only)
+        try:
+            storage.upload_audio(audio_bytes, att_name, message_id)
+        except Exception as e:
+            # Storage upload failure is non-fatal; log and continue processing
+            logger.error("Blob upload failed for '%s': %s (continuing)", att_name, e)
+
+        # Transcribe and summarize (reads from in-memory bytes, NOT from blob)
+        try:
+            result = processor.process_audio_bytes(audio_bytes, att_name)
+            all_reports.append(result["report"])
+        except Exception as e:
+            logger.error("Transcription/summarization failed for '%s': %s", att_name, e)
+            had_failure = True
+            # Send failure notification reply to sender
+            try:
+                if DRY_RUN:
+                    logger.info("[DRY RUN] Would have sent failure reply to %s for '%s'", sender, att_name)
+                else:
+                    graph_client.send_failure_reply(message_id, att_name, str(e))
+            except Exception as reply_err:
+                logger.error("Failed to send failure reply: %s", reply_err)
+                # Reply failed: do NOT mark as read, leave for next poll cycle
+                return
+
+    # Step 4: Send consolidated reply with all reports
+    if all_reports:
+        combined_report = "\n\n---\n\n".join(all_reports)
+        try:
+            if DRY_RUN:
+                logger.info("[DRY RUN] Would have sent reply to %s", sender)
+                logger.info("[DRY RUN] Report preview:\n%s", combined_report[:500])
+            else:
+                graph_client.send_reply(message_id, combined_report)
+        except Exception as e:
+            logger.error("Reply send failed for message '%s': %s", subject, e)
+            # Reply failed: do NOT mark as read, leave for next poll cycle
             return
-            
-        output_path.mkdir(parents=True, exist_ok=True)
-        
-        audio_files = []
-        for ext in ["*.wav", "*.mp3"]:
-            audio_files.extend(input_path.glob(ext))
-            
-        if not audio_files:
-            logger.warning(f"No audio files found in {input_dir}")
+
+    # Step 5: Mark as read (FINAL STEP, only after reply succeeds)
+    if not DRY_RUN:
+        try:
+            graph_client.mark_as_read(message_id)
+        except Exception as e:
+            logger.error("Failed to mark message as read: %s", e)
+
+    db.mark_processed(message_id)
+    logger.info("Completed processing for email: '%s'", subject)
+
+
+def run_poll_cycle(
+    auth_manager: GraphAuthManager,
+    graph_client: GraphMailClient,
+    storage: BlobStorageManager,
+    processor: TranscriptionManager,
+    db: ProcessedMessageDB,
+) -> None:
+    """
+    Executes a single poll cycle: fetch and process all unread emails.
+
+    Handles HTTP error codes with structured responses:
+        - 401: Force token refresh and retry once
+        - 429: Exponential backoff with jitter
+
+    Args:
+        auth_manager: OAuth2 token manager.
+        graph_client: Graph mail client.
+        storage: Azure Blob Storage manager.
+        processor: Groq processor.
+        db: SQLite idempotency database.
+    """
+    try:
+        messages = graph_client.fetch_unread_emails()
+        reset_backoff()
+    except requests.HTTPError as e:
+        status_code = e.response.status_code if e.response is not None else None
+
+        if status_code == 401:
+            logger.warning("Received 401. Forcing token refresh and retrying.")
+            try:
+                new_token = auth_manager.get_access_token(force_refresh=True)
+                graph_client.update_token(new_token)
+                messages = graph_client.fetch_unread_emails()
+                reset_backoff()
+            except Exception as retry_err:
+                logger.error("Retry after token refresh failed: %s", retry_err)
+                return
+
+        elif status_code == 429:
+            retry_after_header = e.response.headers.get("Retry-After")
+            retry_after = int(retry_after_header) if retry_after_header else None
+            logger.warning("Rate limited (429). Applying backoff.")
+            apply_backoff(retry_after)
             return
-            
-        logger.info(f"Found {len(audio_files)} audio files to process.")
-        for file in audio_files:
-            self.process_file(str(file), str(output_path))
+
+        else:
+            logger.error("HTTP error fetching emails: %s", e)
+            return
+    except Exception as e:
+        logger.error("Unexpected error fetching emails: %s", e)
+        return
+
+    if not messages:
+        logger.info("No unread emails with attachments.")
+        return
+
+    for message in messages:
+        try:
+            process_single_email(message, graph_client, storage, processor, db)
+        except Exception as e:
+            msg_id = message.get("id", "unknown")
+            logger.error("Unhandled error processing message %s: %s", msg_id[:16], e)
+
+
+def main() -> None:
+    """Entry point: initializes all components and starts the polling loop."""
+    logger.info("=" * 60)
+    logger.info("Voicemail-to-Email Transcription Pipeline - Phase 2")
+    logger.info("=" * 60)
+
+    if DRY_RUN:
+        logger.info("[DRY RUN] Mode enabled. Replies and read-marks will be skipped.")
+
+    try:
+        auth_manager = GraphAuthManager()
+        token = auth_manager.get_access_token()
+        graph_client = GraphMailClient(access_token=token)
+        storage = BlobStorageManager()
+        processor = TranscriptionManager()
+        db = ProcessedMessageDB()
+    except Exception as e:
+        logger.error("Failed to initialize pipeline components: %s", e)
+        sys.exit(1)
+
+    logger.info("Pipeline initialized. Polling every %ds.", POLLING_INTERVAL)
+
+    try:
+        while True:
+            run_poll_cycle(auth_manager, graph_client, storage, processor, db)
+            logger.info("Next poll in %ds.", POLLING_INTERVAL)
+            time.sleep(POLLING_INTERVAL)
+    except KeyboardInterrupt:
+        logger.info("Shutdown signal received. Exiting gracefully.")
+    finally:
+        db.close()
+
 
 if __name__ == "__main__":
-    import argparse
-    
-    parser = argparse.ArgumentParser(description="Voicemail Transcription Batch Processor")
-    parser.add_argument("--input", "-i", type=str, default="input_audio", help="Input folder directory")
-    parser.add_argument("--output", "-o", type=str, default="outputs", help="Output text files directory")
-    
-    args = parser.parse_args()
-    
-    try:
-        manager = TranscriptionManager()
-        manager.process_batch(args.input, args.output)
-    except Exception as e:
-        logger.error(f"Application failed to start: {e}")
+    main()
